@@ -13,11 +13,15 @@ Remarques :
 """
 
 import os
+import time
+import logging
 import requests
 from datetime import datetime, timedelta, date
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 from api_legifrance_query_builder import LegifranceQueryBuilder
+
+logger = logging.getLogger(__name__)
 
 class LegifranceAPI:
     """
@@ -90,8 +94,9 @@ class LegifranceAPI:
         }
 
         try:
-            response = requests.post(self.token_url, headers=headers, data=data)
-            response.raise_for_status()
+            response = self._request_with_retry(
+                "post", self.token_url, headers=headers, data=data,
+            )
 
             token_data = response.json()
             self.access_token = token_data["access_token"]
@@ -116,6 +121,74 @@ class LegifranceAPI:
             "Accept": "application/json",
         }
         return headers
+
+    def _request_with_retry(
+        self,
+        method: str,
+        url: str,
+        max_retries: int = 3,
+        base_delay: float = 1.0,
+        **kwargs,
+    ) -> requests.Response:
+        """
+        Executes an HTTP request with exponential backoff retry on transient errors.
+
+        Retries on: 5xx errors, 429 (rate limit), connection errors, timeouts.
+        On 401, invalidates the cached token and retries once.
+        Does NOT retry on 400, 403, 404 (client errors).
+
+        Args:
+            method: HTTP method ("get" or "post")
+            url: Request URL
+            max_retries: Maximum number of retry attempts
+            base_delay: Base delay in seconds (doubled each retry)
+            **kwargs: Additional arguments passed to requests.get/post
+        """
+        RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+        last_exception = None
+
+        for attempt in range(max_retries + 1):
+            try:
+                response = getattr(requests, method)(url, **kwargs)
+
+                if response.status_code == 401 and attempt == 0:
+                    logger.warning("Token expired (401), refreshing and retrying...")
+                    self.access_token = None
+                    self.token_expires_at = None
+                    kwargs["headers"] = self._get_api_headers()
+                    continue
+
+                if response.status_code in RETRYABLE_STATUS_CODES:
+                    delay = base_delay * (2 ** attempt)
+                    logger.warning(
+                        "HTTP %d on %s (attempt %d/%d), retrying in %.1fs...",
+                        response.status_code, url, attempt + 1, max_retries + 1, delay,
+                    )
+                    if attempt < max_retries:
+                        time.sleep(delay)
+                        continue
+
+                response.raise_for_status()
+                return response
+
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ) as e:
+                last_exception = e
+                delay = base_delay * (2 ** attempt)
+                logger.warning(
+                    "Connection error on %s (attempt %d/%d): %s, retrying in %.1fs...",
+                    url, attempt + 1, max_retries + 1, type(e).__name__, delay,
+                )
+                if attempt < max_retries:
+                    time.sleep(delay)
+                    continue
+
+        if last_exception:
+            raise last_exception
+        response.raise_for_status()
+        return response
 
     def test_connection(self) -> Dict[str, Any]:
         """
@@ -165,8 +238,9 @@ class LegifranceAPI:
         endpoint = f"{self.api_url}/search/ping"
 
         try:
-            response = requests.get(endpoint, headers=self._get_api_headers())
-            response.raise_for_status()
+            response = self._request_with_retry(
+                "get", endpoint, headers=self._get_api_headers(),
+            )
             return response.text.strip()
         except requests.exceptions.HTTPError as e:
             error_msg = f"Erreur HTTP {e.response.status_code} lors du ping"
@@ -372,8 +446,9 @@ class LegifranceAPI:
         payload = queryBuilder.build()
 
         try:
-            response = requests.post(endpoint, headers=self._get_api_headers(), json=payload)
-            response.raise_for_status()
+            response = self._request_with_retry(
+                "post", endpoint, headers=self._get_api_headers(), json=payload,
+            )
             json = response.json()
             summary = self.clean(json) if clean else json
             return summary if summary else "Aucun résultat"
@@ -465,13 +540,14 @@ class LegifranceAPI:
             params = {"textCid": id_}
 
         try:
-            response = requests.post(endpoint, headers=self._get_api_headers(), json=params)
-            response.raise_for_status()
+            response = self._request_with_retry(
+                "post", endpoint, headers=self._get_api_headers(), json=params,
+            )
             api_response = self.clean( response.json() ) if clean else response.json()
             return api_response
 
         except requests.exceptions.RequestException as e:
-            raise Exception(f"Erreur lors de la récupération de l'article")
+            raise Exception(f"Erreur lors de la récupération de l'article: {e}")
 
 
 
